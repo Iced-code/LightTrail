@@ -199,6 +199,49 @@ let topZIndex = 9000;
         text-align: center;
         flex-shrink: 0;
     }
+
+    .lt-attachment-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+        font-size: 12px;
+    }
+
+    .lt-attachment-button {
+        cursor: pointer;
+        padding: 4px 8px;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        background: white;
+    }
+
+    .lt-attachment-button:hover {
+        background: #eee;
+    }
+
+    .lt-attachment-name {
+        color: #555;
+        overflow-wrap: anywhere;
+    }
+
+    .lt-attachment-preview {
+        margin-top: 8px;
+        font-size: 12px;
+    }
+
+    .lt-attachment-preview img {
+        display: block;
+        max-width: 100%;
+        max-height: 150px;
+        margin-top: 5px;
+        border-radius: 4px;
+    }
+
+    .lt-attachment-preview a {
+        color: #2459a6;
+        text-decoration: underline;
+    }
     `
 
     document.head.appendChild(style);
@@ -288,10 +331,176 @@ function getDOMPath(el){
     return stack.join(" > ");
 }
 
+
+/*
+Attachment Configuration.
+*/
+const LT_ALLOWED_FILES = [
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "application/pdf"
+]
+const LT_MAX_FILE_SIZE = 5*1024*1024;
+
+/*
+Uploads selected file to S3 and associates it with a comment.
+*/
+async function uploadAttachment(commentID, file) {
+    if (!LT_ALLOWED_FILES.includes(file.type)) {
+        throw new Error(
+            "Only JPEG, PNG, WebP, and PDF files are supported."
+        );
+    }
+
+    if (file.size > LT_MAX_FILE_SIZE || file.size === 0) {
+        throw new Error("Files must be between 1 byte and 5 MB.");
+    }
+
+    // Request a presigned upload URL.
+    const urlResponse = await fetch(
+        `${LT_SERVER}/comments/${commentID}/attachment-upload-url`,
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                filename: file.name,
+                contentType: file.type,
+                size: file.size
+            })
+        }
+    );
+
+    const urlData = await urlResponse.json();
+
+    if (!urlResponse.ok) {
+        throw new Error(
+            urlData.error || "Could not generate upload URL."
+        );
+    }
+
+    if (!urlData.uploadUrl || !urlData.attachmentKey) {
+        throw new Error("Invalid upload URL response.");
+    }
+
+    // Upload the file directly to S3.
+    const uploadResponse = await fetch(urlData.uploadUrl, {
+        method: "PUT",
+        headers: {
+            "Content-Type": file.type
+        },
+        body: file
+    });
+
+    if (!uploadResponse.ok) {
+        throw new Error(
+            `S3 upload failed: ${uploadResponse.status}`
+        );
+    }
+
+    // Confirm the upload and save attachment metadata.
+    const saveResponse = await fetch(
+        `${LT_SERVER}/comments/${commentID}/attachment`,
+        {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                attachmentKey: urlData.attachmentKey,
+                filename: file.name,
+                contentType: file.type
+            })
+        }
+    );
+
+    const savedData = await saveResponse.json();
+
+    if (!saveResponse.ok) {
+        throw new Error(
+            savedData.error || "Could not save attachment."
+        );
+    }
+
+    return savedData;
+}
+
+
+async function renderAttachment(container, commentID, attachment) {
+    container.innerHTML = "";
+
+    if (!attachment || !attachment.attachment_key) {
+        return;
+    }
+
+    const link = document.createElement("a");
+    link.href = "#";
+    link.textContent = `📎 ${attachment.attachment_filename || "Attachment"}`;
+    link.title = "Download attachment";
+
+    link.addEventListener("click", async (e) => {
+        e.preventDefault();
+
+        try {
+            const response = await fetch(
+                `${LT_SERVER}/comments/${commentID}/attachment-url`
+            );
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.error || "Could not retrieve attachment.");
+            }
+
+            window.open(data.downloadUrl, "_blank", "noopener,noreferrer");
+        } catch (err) {
+            alert(err.message);
+        }
+    });
+
+    // Add the attachment link immediately.
+    container.appendChild(link);
+
+    // Show an image preview for image attachments.
+    if (
+        attachment.attachment_content_type &&
+        attachment.attachment_content_type.startsWith("image/")
+    ) {
+        const preview = document.createElement("img");
+        preview.alt = attachment.attachment_filename || "Attachment preview";
+
+        try {
+            const response = await fetch(
+                `${LT_SERVER}/comments/${commentID}/attachment-url`
+            );
+
+            const data = await response.json();
+
+            if (!response.ok) {
+                throw new Error(data.error || "Could not load preview.");
+            }
+
+            preview.src = data.downloadUrl;
+            preview.style.cursor = "pointer";
+
+            preview.addEventListener("click", () => {
+                window.open(data.downloadUrl, "_blank", "noopener,noreferrer");
+            });
+
+            container.appendChild(preview);
+        } catch (err) {
+            console.error("Could not load attachment preview:", err);
+        }
+    }
+}
+
+
 /*
 Creates popup dialog box for comments.
 */
-function makeDialogBox(e, dialogText, sourceElement, userOwns=true, dialogComment=null){
+function makeDialogBox(e, dialogText, sourceElement, userOwns=true, dialogComment=null, dialogAttachment=null){
     var dialogBox = document.createElement("div");
     dialogBox.className = "lt-dialog-box";
 
@@ -378,6 +587,76 @@ function makeDialogBox(e, dialogText, sourceElement, userOwns=true, dialogCommen
     inputField.placeholder = "Type here...";
     inputField.name = "comment";
 
+
+    // File attachment input.
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.accept = ".jpg,.jpeg,.png,.webp,.pdf";
+    fileInput.style.display = "none";
+
+    // Attachment controls.
+    const attachmentControls = document.createElement("div");
+    attachmentControls.className = "lt-attachment-controls";
+
+    const attachmentBtn = document.createElement("button");
+    attachmentBtn.type = "button";
+    attachmentBtn.className = "lt-attachment-button";
+    attachmentBtn.textContent = "📎 Attach file";
+
+    const attachmentName = document.createElement("span");
+    attachmentName.className = "lt-attachment-name";
+    attachmentName.textContent = "No file selected";
+
+    attachmentBtn.addEventListener("click", () => {
+        fileInput.click();
+    });
+
+    fileInput.addEventListener("change", () => {
+        const file = fileInput.files[0];
+
+        if (!file) return;
+
+        if (!LT_ALLOWED_FILES.includes(file.type)) {
+            alert("Only JPEG, PNG, WebP, and PDF files are supported.");
+            fileInput.value = "";
+            attachmentName.textContent = "No file selected";
+            return;
+        }
+
+        if (file.size > LT_MAX_FILE_SIZE || file.size === 0) {
+            alert("Files must be between 1 byte and 5 MB.");
+            fileInput.value = "";
+            attachmentName.textContent = "No file selected";
+            return;
+        }
+
+        attachmentName.textContent = file.name;
+
+        submitBtn.disabled = false;
+        submitBtn.style.display = "initial";
+    });
+
+    attachmentControls.appendChild(attachmentBtn);
+    attachmentControls.appendChild(attachmentName);
+
+    // Existing attachment display.
+    const attachmentPreview = document.createElement("div");
+    attachmentPreview.className = "lt-attachment-preview";
+
+    const existingAttachment = dialogAttachment;
+
+    if (existingAttachment && existingAttachment.attachment_key) {
+        // Rendered after the dialog has been added to the document.
+        setTimeout(() => {
+            renderAttachment(
+                attachmentPreview,
+                dialogBox.dataset.commentID,
+                existingAttachment
+            );
+        }, 0);
+    }
+
+
     const submitBtn = document.createElement("button");
     submitBtn.className = "lt-submit-button";
     submitBtn.type = "submit";
@@ -389,40 +668,50 @@ function makeDialogBox(e, dialogText, sourceElement, userOwns=true, dialogCommen
         e.preventDefault();
 
         const comment = inputField.value.trim();
-        if(!comment) return;
+        const file = fileInput.files[0];
 
-        const domPath = getDOMPath(sourceElement);
-        
-        const commentID = dialogBox.dataset.commentID;
-        if(!commentID){
-            // new comment being added
-            const response = await fetch(`${LT_SERVER}/comments`, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    page_url: window.location.origin + window.location.pathname, // url without sections or params
-                    dom_path: domPath,
-                    selected_text: dialogText,
-                    comment_text: comment,
-                    pos_x: dialogBox.offsetLeft,
-                    pos_y: dialogBox.offsetTop,
-                    author_id: authorID
-                })
-            });
-            const saved = await response.json();
-            dialogBox.dataset.commentID = saved.id;
-
-            refreshHUD();
+        if (!comment) {
+            alert("Please enter a comment.");
+            return;
         }
-        else {
-            if(comment === ""){  // existing comment made empty, deleting comment box.
-                await fetch(`${LT_SERVER}/comments/${commentID}`, { method: "DELETE" });
-                refreshHUD();
-            } 
-            else {  // existing comment being updated.
-                await fetch(`${LT_SERVER}/comments/${commentID}`, {
+
+        try {
+            submitBtn.disabled = true;
+            submitBtn.textContent = "Saving...";
+
+            const domPath = getDOMPath(sourceElement);
+
+            let commentID = dialogBox.dataset.commentID;
+
+            // Save a new comment first.
+            if (!commentID) {
+                const response = await fetch(`${LT_SERVER}/comments`, {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        page_url: window.location.origin + window.location.pathname,
+                        dom_path: domPath,
+                        selected_text: dialogText,
+                        comment_text: comment,
+                        pos_x: dialogBox.offsetLeft,
+                        pos_y: dialogBox.offsetTop,
+                        author_id: authorID
+                    })
+                });
+
+                const saved = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(saved.error || "Could not save comment.");
+                }
+
+                commentID = saved.id;
+                dialogBox.dataset.commentID = commentID;
+            } else {
+                // Update an existing comment.
+                const response = await fetch(`${LT_SERVER}/comments/${commentID}`, {
                     method: "POST",
                     headers: {
                         "Content-Type": "application/json"
@@ -430,19 +719,51 @@ function makeDialogBox(e, dialogText, sourceElement, userOwns=true, dialogCommen
                     body: JSON.stringify({
                         comment_text: comment,
                         pos_x: dialogBox.offsetLeft,
-                        pos_y: dialogBox.offsetTop,
+                        pos_y: dialogBox.offsetTop
                     })
                 });
-                refreshHUD();
+
+                if (!response.ok) {
+                    throw new Error("Could not update comment.");
+                }
             }
+
+            // Upload attachment if one was selected.
+            if (file) {
+                submitBtn.textContent = "Uploading...";
+
+                const savedAttachment = await uploadAttachment(commentID, file);
+
+                await renderAttachment(
+                    attachmentPreview,
+                    commentID,
+                    savedAttachment
+                );
+
+                fileInput.value = "";
+            }
+
+            refreshHUD();
+
+            // Hide and disable editing controls.
+            submitBtn.disabled = true;
+            submitBtn.style.display = "none";
+
+            closeBtn.disabled = true;
+            closeBtn.style.display = "none";
+
+            attachmentBtn.disabled = true;
+            attachmentBtn.style.display = "none";
+
+            attachmentName.textContent = "";
+
+        } catch (err) {
+            console.error("Comment submission error:", err);
+            alert(err.message);
+
+            submitBtn.disabled = false;
+            submitBtn.textContent = "Comment";
         }
-
-        // Hides and disables submit and close buttons when comment inputted.
-        submitBtn.disabled = true;
-        submitBtn.style.display = "none";
-
-        closeBtn.disabled = true;
-        closeBtn.style.display = "none";
     });
 
     /*
@@ -489,13 +810,17 @@ function makeDialogBox(e, dialogText, sourceElement, userOwns=true, dialogCommen
     }
 
     form.appendChild(inputField);
-    if(userOwns) {
+    if (userOwns) {
+        form.appendChild(attachmentControls);
+        form.appendChild(fileInput);
         form.appendChild(submitBtn);
     }
+
     form.appendChild(closeBtn);
- 
+
     dialogBox.appendChild(label);
     dialogBox.appendChild(form);
+    dialogBox.appendChild(attachmentPreview);
 
     return dialogBox;
 }
@@ -567,7 +892,18 @@ async function loadComments() {
 
         const element = document.querySelector(c.dom_path);
         const ownership = c.author_id === authorID;
-        const box = makeDialogBox(e=fEvent, dialogText=c.selected_text, sourceElement=element, userOwns=ownership, dialogComment=c.comment_text);
+        const box = makeDialogBox(
+            e=fEvent, 
+            dialogText=c.selected_text, 
+            sourceElement=element, 
+            userOwns=ownership, 
+            dialogComment=c.comment_text,
+            dialogAttachment=c.attachment_key ? {
+                attachment_key: c.attachment_key,
+                attachment_filename: c.attachment_filename,
+                attachment_content_type: c.attachment_content_type
+            } : null
+        );
         box.dataset.commentID = c.id;
 
         document.body.appendChild(box);
@@ -725,6 +1061,20 @@ ws.addEventListener('message', (event) => {
                 box.querySelector('textarea').value = data.comment.comment_text;
                 box.style.left = `${data.comment.pos_x}px`;
                 box.style.top = `${data.comment.pos_y}px`;
+
+                const attachmentPreview = box.querySelector(".lt-attachment-preview");
+
+                if (attachmentPreview) {
+                    renderAttachment(
+                        attachmentPreview,
+                        data.comment.id,
+                        data.comment.attachment_key ? {
+                            attachment_key: data.comment.attachment_key,
+                            attachment_filename: data.comment.attachment_filename,
+                            attachment_content_type: data.comment.attachment_content_type
+                        } : null
+                    );
+                }
             }
         });
     }

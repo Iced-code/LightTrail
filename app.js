@@ -9,7 +9,7 @@ const crypto = require('crypto');
 const {
     S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand
 } = require('@aws-sdk/client-s3');
-const { getSignedURL } = require('@aws-sdk/s3-request-presigner');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { ppid } = require('process');
 
 
@@ -214,7 +214,7 @@ app.post("/comments/:id/attachment-upload-url", async (req, res) => {
             ContentType: contentType
         });
 
-        const uploadUrl = await getSignedURL(
+        const uploadUrl = await getSignedUrl(
             s3,
             command,
             { expiresIn: 300 }
@@ -239,7 +239,7 @@ app.post("/comments/:id/attachment", async (req, res) => {
         const {
             filename,
             contentType,
-            size
+            attachmentKey
         } = req.body;
 
         const commentID = req.params.id;
@@ -359,7 +359,7 @@ app.get('/comments/:id/attachment-url', async (req, res) => {
                 attachment.attachment_content_type || 'application/octet-stream'
         });
 
-        const downloadUrl = await getSignedURL(
+        const downloadUrl = await getSignedUrl(
             s3,
             command,
             { expiresIn: 300 }
